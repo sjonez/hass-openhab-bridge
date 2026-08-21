@@ -72,6 +72,34 @@ Two consequences drive the code:
    command, however, always fires `type: command`, even when the value is unchanged.
    Scene switches depend on this: they emit *only* `ItemCommandEvent`.
 
+### Group items are a separate event family
+
+**A `Group` item whose aggregate moves because a MEMBER changed emits neither
+`ItemStateEvent` nor `ItemStateChangedEvent.`** It emits a parallel pair, on a topic
+one level deeper that names the member which triggered the recalculation:
+
+| Action in openHAB | Events emitted | Topic |
+|---|---|---|
+| Member changes, aggregate **moves** | `GroupStateUpdatedEvent` + `GroupItemStateChangedEvent` | `openhab/items/{group}/{member}/statechanged` |
+| Member changes, aggregate **unchanged** | `GroupStateUpdatedEvent` only | `…/stateupdated` |
+| Something posts **directly to the group** | ordinary `ItemStateEvent` etc. | `openhab/items/{group}/state` |
+
+The mapping is exact: `GroupStateUpdatedEvent` ≡ `ItemStateEvent`, and
+`GroupItemStateChangedEvent` ≡ `ItemStateChangedEvent` (it is the only one of the two
+carrying `oldValue`). `CHANGED_EVENT_TYPES` in `const.py` holds both "changed" types so
+the two families stay in step.
+
+Two traps, both verified against a real openHAB rather than reasoned about:
+
+- **Missing these types is silent.** They are dropped by openHAB's *server-side* type
+  filter, so nothing arrives to log. A group entity then sits frozen at whatever the
+  startup REST resync read, looking merely stale rather than broken — and posting
+  directly to the group *does* update it, which makes the item look fine when tested by
+  hand. This shipped as a real bug: a group temperature sensor was stale for a day.
+- **The per-item topic filter needed no change.** `openhab/items/{group}/*` does match
+  the deeper `…/{member}/statechanged` — openHAB's `*` matches the remainder of the
+  path, not a single segment. Worth knowing before "fixing" a filter that isn't broken.
+
 ### REST
 
 - `GET /rest/items?metadata=autoupdate` — item list including the autoupdate flag.

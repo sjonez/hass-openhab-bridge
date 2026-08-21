@@ -135,6 +135,13 @@ Verified against a real openHAB server:
 | Item goes OFF → ON | `ItemStateEvent` + `ItemStateUpdatedEvent` + `ItemStateChangedEvent` | `type: changed`, with `old_value` |
 | Item is ON, updated to ON again | `ItemStateEvent` + `ItemStateUpdatedEvent` | none — nothing changed |
 | Item commanded, any value | `ItemCommandEvent` | `type: command` |
+| **Group** aggregate moves because a member changed | `GroupStateUpdatedEvent` + `GroupItemStateChangedEvent` | `type: changed`, with `old_value` |
+| **Group** member changes but aggregate does not | `GroupStateUpdatedEvent` | none — nothing changed |
+
+`Group` items are a separate event family: a group whose aggregated state moves because one of
+its *members* changed emits neither `ItemStateEvent` nor `ItemStateChangedEvent`. Both are
+handled, so group items behave exactly like any other; the events are simply reported against
+the group, not the member that triggered them.
 
 A command is reported whatever value it carries, including commanding an item to the state it
 already holds — the case that matters for scene switches, button items and `autoupdate="false"`

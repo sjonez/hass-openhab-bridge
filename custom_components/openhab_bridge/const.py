@@ -107,10 +107,25 @@ SUBSCRIBED_EVENT_TYPES: Final = [
     # openHAB sends no state event at all. Scene switches and button items
     # behave this way, so without it those are invisible to Home Assistant.
     "ItemCommandEvent",
+    # A Group item whose aggregated state moves because a MEMBER changed emits
+    # ONLY these two -- never ItemStateEvent or ItemStateChangedEvent. Without
+    # them a group entity is frozen at whatever the startup REST resync read,
+    # and only a direct post to the group itself ever moves it again. Verified
+    # against a real openHAB. They arrive on a deeper topic,
+    # openhab/items/{group}/{member}/statechanged, which the per-item topic
+    # filter still matches: openHAB's "*" matches the remainder of the path,
+    # not a single segment.
+    "GroupItemStateChangedEvent",
+    "GroupStateUpdatedEvent",
     "ItemAddedEvent",
     "ItemUpdatedEvent",
     "ItemRemovedEvent",
 ]
+
+# Events that mean "the value actually moved", as opposed to merely being
+# reported again. These carry oldValue and are the only ones that fire a
+# changed event on the HA bus.
+CHANGED_EVENT_TYPES: Final = ("ItemStateChangedEvent", "GroupItemStateChangedEvent")
 
 PLATFORMS: Final = [
     Platform.BINARY_SENSOR,

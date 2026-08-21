@@ -33,6 +33,7 @@ from .api import (
     OpenHabNotFoundError,
 )
 from .const import (
+    CHANGED_EVENT_TYPES,
     CONF_BASE_URL,
     CONF_ITEMS,
     CONF_TOKEN,
@@ -301,7 +302,11 @@ class OpenHabCoordinator:
         # every change would be reported twice. It is also the only one
         # carrying the previous value. An update repeating the value an item
         # already held produces neither, which is correct: nothing changed.
-        if event.type == "ItemStateChangedEvent":
+        #
+        # Groups follow the same shape one topic level deeper, with
+        # GroupStateUpdatedEvent and GroupItemStateChangedEvent standing in for
+        # the two: only the changed one carries oldValue, so only it fires.
+        if event.type in CHANGED_EVENT_TYPES:
             self._fire_item_event(
                 name, value, EVENT_TYPE_CHANGED, old_value=event.old_value
             )

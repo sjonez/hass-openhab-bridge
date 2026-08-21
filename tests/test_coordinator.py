@@ -59,6 +59,40 @@ def _command_event(item: str, value: str) -> OpenHabEvent:
     )
 
 
+# Group aggregation events. Shapes copied from a real openHAB: they arrive on a
+# topic one level deeper, naming the member that triggered the recalculation,
+# and the group itself is at parts[2].
+def _group_updated_event(group: str, member: str, value: str) -> OpenHabEvent:
+    """A group's aggregate was recalculated -- the counterpart of ItemStateEvent."""
+    return OpenHabEvent(
+        type="GroupStateUpdatedEvent",
+        topic=f"openhab/items/{group}/{member}/stateupdated",
+        payload={
+            "type": "Decimal",
+            "value": value,
+            "lastStateUpdate": "2026-08-21T23:15:27.485141706+01:00[Europe/London]",
+        },
+    )
+
+
+def _group_changed_event(
+    group: str, member: str, value: str, old: str
+) -> OpenHabEvent:
+    """A group's aggregate moved -- counterpart of ItemStateChangedEvent."""
+    return OpenHabEvent(
+        type="GroupItemStateChangedEvent",
+        topic=f"openhab/items/{group}/{member}/statechanged",
+        payload={
+            "type": "Decimal",
+            "value": value,
+            "oldType": "Decimal",
+            "oldValue": old,
+            "lastStateUpdate": "2026-08-21T23:15:27.485141706+01:00[Europe/London]",
+            "lastStateChange": "2026-08-21T23:15:27.485141706+01:00[Europe/London]",
+        },
+    )
+
+
 async def test_initial_state_comes_from_openhab(hass, config_entry, mock_client):
     """openHAB always wins on startup."""
     coordinator = await _coordinator(hass, config_entry, mock_client)
@@ -284,6 +318,68 @@ async def test_every_event_pushes_last_event_signal(hass, config_entry, mock_cli
     await hass.async_block_till_done()
 
     assert len(signals) == 1
+
+
+async def test_group_member_change_updates_the_group_entity(
+    hass, config_entry, mock_client
+):
+    """Regression: a group entity froze at whatever the startup resync read.
+
+    A Group whose aggregate moves because a MEMBER changed emits only
+    GroupStateUpdatedEvent and GroupItemStateChangedEvent -- never
+    ItemStateEvent or ItemStateChangedEvent. Those were not subscribed, so
+    group entities never updated at all unless something posted directly to
+    the group itself.
+    """
+    coordinator = await _coordinator(hass, config_entry, mock_client)
+    events = async_capture_events(hass, EVENT_ITEM_EVENT)
+
+    coordinator._handle_event(
+        _group_updated_event("Kitchen_Light", "Kitchen_Light_Left", "ON")
+    )
+    coordinator._handle_event(
+        _group_changed_event("Kitchen_Light", "Kitchen_Light_Left", "ON", "OFF")
+    )
+    await hass.async_block_till_done()
+
+    # The group is at parts[2], so the state lands on the group, not the member.
+    assert coordinator.states["Kitchen_Light"] == "ON"
+    # Reported exactly once, keyed off the changed event, with the old value.
+    assert len(events) == 1
+    assert events[0].data["item"] == "Kitchen_Light"
+    assert events[0].data["type"] == "changed"
+    assert events[0].data["value"] == "ON"
+    assert events[0].data["old_value"] == "OFF"
+
+
+async def test_group_update_without_a_change_is_not_an_event(
+    hass, config_entry, mock_client
+):
+    """A recalculation that lands on the same value is not news.
+
+    openHAB emits GroupStateUpdatedEvent alone when a member moves but the
+    aggregate does not -- the group counterpart of a same-value update, which
+    must not reach the bus.
+    """
+    coordinator = await _coordinator(hass, config_entry, mock_client)
+    events = async_capture_events(hass, EVENT_ITEM_EVENT)
+    assert coordinator.states["Kitchen_Light"] == "OFF"
+
+    coordinator._handle_event(
+        _group_updated_event("Kitchen_Light", "Kitchen_Light_Left", "OFF")
+    )
+    await hass.async_block_till_done()
+
+    assert events == []
+    assert coordinator.states["Kitchen_Light"] == "OFF"
+
+
+async def test_group_event_types_are_subscribed(hass, config_entry, mock_client):
+    """The subscription is what openHAB filters on, so it must include them."""
+    from custom_components.openhab_bridge.const import SUBSCRIBED_EVENT_TYPES
+
+    assert "GroupItemStateChangedEvent" in SUBSCRIBED_EVENT_TYPES
+    assert "GroupStateUpdatedEvent" in SUBSCRIBED_EVENT_TYPES
 
 
 async def test_change_is_reported_once_with_the_old_value(

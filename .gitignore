@@ -10,3 +10,6 @@ htmlcov/
 
 # Local-only: Windows lru-dict pin override, created on demand.
 overrides.txt
+
+# Local tokensave code-graph index -- machine-specific, never commit.
+.tokensave/
