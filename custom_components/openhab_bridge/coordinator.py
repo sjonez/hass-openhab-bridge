@@ -130,6 +130,7 @@ class OpenHabCoordinator:
             on_disconnected=self._handle_disconnected,
             on_auth_failed=self._handle_auth_failed,
             on_unsupported=self._handle_unsupported,
+            on_supported=self._handle_supported,
         )
         self._auth_failed: str | None = None
         self._last_resync: float = 0.0
@@ -226,16 +227,54 @@ class OpenHabCoordinator:
         by_name = {item.name: item for item in items}
         configured = self.configured_items
 
+        # A restarting openHAB serves REST before its item registry has
+        # finished loading, answering 200 with an empty or partial list. Taking
+        # that at face value marks every configured item as removed and raises
+        # a repair for each -- which is what happened in the field. openHAB
+        # with no items at all is not a real state worth trusting, so treat the
+        # whole snapshot as unusable and leave everything as it was.
+        if not by_name:
+            _LOGGER.warning(
+                "openHAB returned an empty item list; treating as not ready "
+                "rather than assuming every item was removed"
+            )
+            return
+
         for name in configured:
             item = by_name.get(name)
             if item is None:
-                self._mark_missing(name)
+                # Absence from the list is weak evidence -- it is also what a
+                # partially-loaded registry looks like. Confirm against the
+                # item itself before telling the user it is gone.
+                if await self._async_confirm_missing(name):
+                    self._mark_missing(name)
                 continue
             self._mark_present(name)
             self.items[name] = item
             if item.state is not None:
                 self._apply_state(name, item.state, from_resync=True)
             self._check_type_compatibility(name, item)
+
+    async def _async_confirm_missing(self, name: str) -> bool:
+        """Check an item is really gone rather than missing from a stale list.
+
+        Only runs for items that already look missing, which is normally none,
+        so the extra request costs nothing in the common case.
+        """
+        try:
+            item = await self.client.async_get_item(name)
+        except OpenHabNotFoundError:
+            return True
+        except OpenHabError as err:
+            # Cannot tell; say nothing rather than raise a repair on a guess.
+            _LOGGER.debug("Could not confirm whether %s is missing: %s", name, err)
+            return False
+        # Still there: the list was stale or partial, so treat it as present.
+        self._mark_present(name)
+        self.items[name] = item
+        if item.state is not None:
+            self._apply_state(name, item.state, from_resync=True)
+        return False
 
     # -- inbound events ---------------------------------------------------
 
@@ -395,6 +434,11 @@ class OpenHabCoordinator:
     def _handle_unsupported(self) -> None:
         repairs.async_raise_websocket_unsupported(self.hass, self.entry)
         self._notify_connection()
+
+    @callback
+    def _handle_supported(self) -> None:
+        """The endpoint answered, so clear any earlier "unsupported" claim."""
+        repairs.async_clear_websocket_unsupported(self.hass, self.entry)
 
     @callback
     def _notify_connection(self) -> None:

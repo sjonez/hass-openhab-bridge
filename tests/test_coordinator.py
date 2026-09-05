@@ -14,6 +14,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
+from custom_components.openhab_bridge.api import OpenHabNotFoundError
 from custom_components.openhab_bridge.const import (
     DOMAIN,
     EVENT_COMMAND_UNCONFIRMED,
@@ -262,6 +263,8 @@ async def test_missing_item_raises_one_issue_and_clears(
     mock_client.async_get_items.return_value = [
         item for item in items if item.name != "Kitchen_Light"
     ]
+    # Genuinely gone, so asking for it directly 404s too.
+    mock_client.async_get_item.side_effect = OpenHabNotFoundError("gone")
     await coordinator.async_resync()
     await coordinator.async_resync()
 
@@ -274,12 +277,64 @@ async def test_missing_item_raises_one_issue_and_clears(
     assert "Kitchen_Light" in issues[0].issue_id
 
     mock_client.async_get_items.return_value = items
+    mock_client.async_get_item.side_effect = None
     await coordinator.async_resync()
     assert not [
         issue
         for issue in registry.issues.values()
         if issue.domain == DOMAIN and "item_missing" in issue.issue_id
     ]
+
+
+async def test_empty_item_list_is_not_a_mass_removal(
+    hass, config_entry, mock_client, items
+):
+    """A restarting openHAB serves REST before its item registry has loaded.
+
+    It answers 200 with an empty list, which previously marked every
+    configured item as removed and raised a repair for each. That happened in
+    the field: 13 repairs in one second, for items that all still existed.
+    """
+    coordinator = await _coordinator(hass, config_entry, mock_client)
+    registry = ir.async_get(hass)
+
+    mock_client.async_get_items.return_value = []
+    await coordinator.async_resync()
+
+    assert not [
+        issue
+        for issue in registry.issues.values()
+        if issue.domain == DOMAIN and "item_missing" in issue.issue_id
+    ]
+    # The last known states survive rather than being wiped.
+    assert coordinator.states["Kitchen_Light"] == "OFF"
+
+
+async def test_item_absent_from_a_partial_list_is_confirmed_first(
+    hass, config_entry, mock_client, items
+):
+    """A partial list is not proof: the item itself is asked before claiming.
+
+    openHAB can answer with a non-empty but incomplete registry while still
+    loading, which an emptiness check alone would not catch.
+    """
+    coordinator = await _coordinator(hass, config_entry, mock_client)
+    registry = ir.async_get(hass)
+
+    kitchen = next(item for item in items if item.name == "Kitchen_Light")
+    mock_client.async_get_items.return_value = [
+        item for item in items if item.name != "Kitchen_Light"
+    ]
+    # Still fetchable directly, so it was never gone.
+    mock_client.async_get_item.return_value = kitchen
+    await coordinator.async_resync()
+
+    assert not [
+        issue
+        for issue in registry.issues.values()
+        if issue.domain == DOMAIN and "item_missing" in issue.issue_id
+    ]
+    mock_client.async_get_item.assert_awaited_with("Kitchen_Light")
 
 
 async def test_repeat_update_is_not_an_event(hass, config_entry, mock_client):

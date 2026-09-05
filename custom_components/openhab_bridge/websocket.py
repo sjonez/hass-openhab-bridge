@@ -23,6 +23,7 @@ from .const import (
     HEARTBEAT_INTERVAL,
     HEARTBEAT_TOPIC,
     SUBSCRIBED_EVENT_TYPES,
+    UNSUPPORTED_REPAIR_THRESHOLD,
     WS_EVENT_TYPE,
 )
 
@@ -123,6 +124,7 @@ class OpenHabWebsocket:
         on_disconnected: Callable[[], None],
         on_auth_failed: Callable[[str], None],
         on_unsupported: Callable[[], None],
+        on_supported: Callable[[], None] = lambda: None,
     ) -> None:
         """Wire up the callbacks the coordinator supplies."""
         self._client = client
@@ -134,6 +136,10 @@ class OpenHabWebsocket:
         self._on_disconnected = on_disconnected
         self._on_auth_failed = on_auth_failed
         self._on_unsupported = on_unsupported
+        self._on_supported = on_supported
+        # Consecutive 404s on the handshake. Reset by any success, so only a
+        # genuinely unsupported server ever reaches the repair threshold.
+        self._unsupported_streak = 0
 
         self._task: asyncio.Task | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
@@ -179,10 +185,19 @@ class OpenHabWebsocket:
                 self._on_auth_failed(str(err))
                 return
             except _UnsupportedError:
+                # A 404 here is ambiguous: either this openHAB is too old to
+                # have /ws/events, or it is simply still starting up and has
+                # not registered the endpoint yet. Those look identical, and
+                # giving up permanently on the second one leaves the
+                # integration dead until Home Assistant restarts -- entities
+                # unavailable and stale repairs that can never clear. So keep
+                # retrying either way, and only tell the user the server is
+                # unsupported once it has stayed that way, which a restarting
+                # openHAB never does.
                 self.stats.last_error = "openHAB has no /ws/events endpoint"
-                self._mark_disconnected()
-                self._on_unsupported()
-                return
+                self._unsupported_streak += 1
+                if self._unsupported_streak == UNSUPPORTED_REPAIR_THRESHOLD:
+                    self._on_unsupported()
             except Exception as err:
                 self.stats.last_error = str(err)
                 _LOGGER.debug("openHAB WebSocket dropped: %s", err)
@@ -232,6 +247,10 @@ class OpenHabWebsocket:
             self.stats.reconnect_attempts = 0
             self.stats.at_ceiling_since = None
             self.stats.last_error = None
+            # The endpoint answered, so any earlier 404 was a restarting
+            # server, not an unsupported one.
+            self._unsupported_streak = 0
+            self._on_supported()
             self.connected_event.set()
 
             # Resync from REST first, then replay anything that arrived while

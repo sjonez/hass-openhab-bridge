@@ -264,7 +264,7 @@ each **auto-deleted** when its condition clears. Three have guided fix flows.
 | Item type changed incompatibly | ✓ | Offers platforms valid for the new type |
 | Repeated state parse failures | ✓ | Same platform-change flow; threshold 5 |
 | Persistently unreachable | — | Backoff at its ceiling for >15 min |
-| openHAB too old / no WebSocket | — | Explains the minimum version; no polling fallback exists |
+| openHAB too old / no WebSocket | — | Explains the minimum version; no polling fallback exists. Only after `UNSUPPORTED_REPAIR_THRESHOLD` consecutive 404s, and cleared on the next successful connect — see below |
 | Feedback loop detected | — | Names the item, points at the likely automation |
 | Commands not being acted on | — | ≥3 unconfirmed commands: almost certainly an offline Thing, not a bridge fault |
 
@@ -284,6 +284,38 @@ covered by regression tests going through `async_create_fix_flow`:
 - **A re-map picker cannot be a plain dropdown** at 2,887 items: unsearchable, and it
   preselects the first entry. It is a two-step search-then-pick flow, capped at
   `MAX_REMAP_MATCHES = 30`.
+
+### A restarting openHAB is not a broken one
+
+Everything above assumes openHAB's answers are trustworthy. During a restart they are
+not, and this produced a real outage: **13 "item removed" repairs in one second, for
+items that all still existed, and an integration that stayed dead until Home Assistant
+was reloaded.** Two independent causes, each worth guarding against separately.
+
+**openHAB serves REST before its item registry has loaded.** `/rest/items` answers
+`200` with an empty or partial list. Taken at face value that reads as "the user deleted
+everything", so `async_resync` now refuses to conclude that:
+
+- An **empty** list is treated as "not ready" — the whole snapshot is discarded and
+  nothing is marked missing. openHAB with zero items is not a real state.
+- An item merely **absent from a non-empty list** is confirmed with a direct
+  `GET /rest/items/{name}` before any repair is raised. A partial registry is not
+  necessarily empty, so the emptiness check alone would not catch it. This costs one
+  request per apparently-missing item, which is normally none.
+
+**openHAB serves REST before registering `/ws/events`.** The handshake 404s for a few
+seconds during boot — identical to what a genuinely too-old openHAB returns forever.
+The loop used to `return` on that, permanently. The failure was maximally unhelpful:
+the config entry still reported `loaded`, so nothing looked wrong, while every entity
+sat unavailable, `reconnect_attempts` froze at 1, and the stale repairs could never
+clear because clearing them requires a resync and a resync only happens on reconnect.
+
+So a 404 is now retried like any other failure, and the repair is only raised after
+`UNSUPPORTED_REPAIR_THRESHOLD` consecutive ones, cleared again on the next successful
+connect. A restarting server never reaches the threshold; a truly unsupported one never
+stops. **The general rule: never let an ambiguous, self-correcting condition terminate
+the reconnect loop.** Auth failure is the sole exception, and only because retrying a
+rejected token genuinely cannot help.
 
 ---
 

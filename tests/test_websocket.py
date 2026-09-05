@@ -1,15 +1,22 @@
-"""Decoding of openHAB WebSocket frames."""
+"""Decoding of openHAB WebSocket frames, and the reconnect loop's contract."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from custom_components.openhab_bridge.api import _clean_label, _parse_autoupdate
+from custom_components.openhab_bridge.const import UNSUPPORTED_REPAIR_THRESHOLD
 from custom_components.openhab_bridge.websocket import (
     ITEM_TOPIC_WILDCARD,
     MAX_TOPIC_FILTERS,
     OpenHabEvent,
+    OpenHabWebsocket,
     _decode_payload,
+    _UnsupportedError,
     item_topic_filters,
 )
 
@@ -123,3 +130,78 @@ def test_autoupdate_metadata_parsing():
     assert _parse_autoupdate({"autoupdate": {"value": "true"}}) is True
     assert _parse_autoupdate({"autoupdate": {"value": "false"}}) is False
     assert _parse_autoupdate({"autoupdate": {"value": "FALSE"}}) is False
+
+
+def _websocket(**overrides) -> OpenHabWebsocket:
+    """A websocket wired to mocks; nothing here touches the network."""
+    kwargs = {
+        "on_event": MagicMock(),
+        "topic_filters": lambda: [],
+        "task_factory": lambda coro, name: asyncio.create_task(coro, name=name),
+        "on_connected": AsyncMock(),
+        "on_disconnected": MagicMock(),
+        "on_auth_failed": MagicMock(),
+        "on_unsupported": MagicMock(),
+        "on_supported": MagicMock(),
+    }
+    kwargs.update(overrides)
+    return OpenHabWebsocket(MagicMock(), MagicMock(), **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_handshake_404_keeps_retrying(monkeypatch):
+    """A 404 must not permanently disable the integration.
+
+    openHAB serves REST before registering /ws/events, so a restart produces
+    404s there for a few seconds. Treating that as "this server is too old"
+    and stopping left the integration dead until Home Assistant restarted --
+    entities unavailable and stale repairs that could never clear. This
+    happened in the field.
+    """
+    on_unsupported = MagicMock()
+    on_supported = MagicMock()
+    ws = _websocket(on_unsupported=on_unsupported, on_supported=on_supported)
+
+    attempts = 0
+
+    async def fake_connect() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts >= UNSUPPORTED_REPAIR_THRESHOLD + 2:
+            ws._closing = True
+            return
+        raise _UnsupportedError
+
+    monkeypatch.setattr(ws, "_connect_and_read", fake_connect)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    await ws._run()
+
+    # It kept going rather than giving up after the first 404.
+    assert attempts == UNSUPPORTED_REPAIR_THRESHOLD + 2
+    # And only claimed "unsupported" once it had stayed that way.
+    assert on_unsupported.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_transient_404_never_claims_unsupported(monkeypatch):
+    """A brief 404 while openHAB boots must not raise a repair at all."""
+    on_unsupported = MagicMock()
+    ws = _websocket(on_unsupported=on_unsupported)
+
+    attempts = 0
+
+    async def fake_connect() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts > UNSUPPORTED_REPAIR_THRESHOLD - 2:
+            ws._closing = True
+            return
+        raise _UnsupportedError
+
+    monkeypatch.setattr(ws, "_connect_and_read", fake_connect)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    await ws._run()
+
+    on_unsupported.assert_not_called()

@@ -89,6 +89,11 @@ BACKOFF_INITIAL: Final = 1.0
 BACKOFF_MAX: Final = 60.0
 # How long the backoff may sit at its ceiling before we raise a repair.
 UNREACHABLE_REPAIR_AFTER: Final = 15 * 60
+# Consecutive 404s on the WebSocket handshake before we claim the server has
+# no /ws/events endpoint. A restarting openHAB serves 404 there for a few
+# seconds, so a single one means nothing; a server that truly lacks it never
+# stops. With exponential backoff this spans roughly a minute.
+UNSUPPORTED_REPAIR_THRESHOLD: Final = 5
 
 # Loop / echo safety
 PENDING_TIMEOUT: Final = 5.0

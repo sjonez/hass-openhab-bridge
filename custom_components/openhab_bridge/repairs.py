@@ -171,6 +171,18 @@ def async_raise_websocket_unsupported(hass: HomeAssistant, entry: ConfigEntry) -
 
 
 @callback
+def async_clear_websocket_unsupported(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    """The endpoint answered, so it exists after all.
+
+    Reached when the earlier 404s were a restarting openHAB rather than an
+    openHAB too old to have /ws/events.
+    """
+    _clear(hass, entry, ISSUE_WS_UNSUPPORTED)
+
+
+@callback
 def async_raise_feedback_loop(
     hass: HomeAssistant, entry: ConfigEntry, item: str
 ) -> None:
