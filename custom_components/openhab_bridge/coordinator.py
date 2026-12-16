@@ -503,22 +503,42 @@ class OpenHabCoordinator:
 
     async def _write(self, name: str, value: str, is_command: bool) -> None:
         self._supersede_pending(name)
+        # Register before sending, not after: the WebSocket is a separate
+        # connection, and openHAB often delivers the echo on it before the REST
+        # call has returned. Recorded late, that echo finds nothing to confirm
+        # and the write later expires as "unconfirmed" despite having worked.
+        self._seq += 1
+        pending = PendingWrite(value=value, seq=self._seq, sent_at=time.monotonic())
+        self._pending[name] = pending
+
+        sent = False
         try:
             if is_command:
                 await self.client.async_send_command(name, value)
             else:
                 await self.client.async_post_update(name, value)
+            sent = True
         except OpenHabAuthError as err:
             self.entry.async_start_reauth(self.hass)
             raise HomeAssistantError(str(err)) from err
         except OpenHabError as err:
             raise HomeAssistantError(f"Writing '{name}' failed: {err}") from err
+        finally:
+            # Covers cancellation too, which would otherwise leave an entry
+            # with no expiry timer behind for good.
+            if not sent:
+                self._discard_write(name, pending)
 
-        self._seq += 1
+        if self._pending.get(name) is not pending:
+            # Already confirmed, or replaced by a newer write, while the
+            # request was in flight. Either way there is nothing to time out.
+            return
+
+        # The clock starts once openHAB has accepted the request, so a slow
+        # response does not eat into the confirmation window.
         timeout = (
             PENDING_TIMEOUT if self.autoupdate(name) else PENDING_TIMEOUT_NO_AUTOUPDATE
         )
-        pending = PendingWrite(value=value, seq=self._seq, sent_at=time.monotonic())
         # functools.partial keeps the @callback marker visible to Home
         # Assistant, so expiry runs on the event loop. A bare lambda is treated
         # as a plain function and dispatched to an executor thread, where
@@ -526,7 +546,20 @@ class OpenHabCoordinator:
         pending.cancel = async_call_later(
             self.hass, timeout, partial(self._on_pending_expired, name)
         )
-        self._pending[name] = pending
+
+    def _discard_write(self, name: str, pending: PendingWrite) -> None:
+        """Forget a write that never reached openHAB, so it has no echo."""
+        if self._pending.get(name) is pending:
+            del self._pending[name]
+            return
+        # A newer write replaced it mid-request and queued its value as a stale
+        # echo to swallow. None is coming, so left in place that entry would
+        # swallow a genuine change instead.
+        entries = self._superseded.get(name, [])
+        for index, (value, _expires) in enumerate(entries):
+            if value == pending.value:
+                del entries[index]
+                return
 
     def _record_write(self, guard: WriteGuard, now: float, value: str) -> bool:
         """Record a write; return True if this trips the oscillation detector."""

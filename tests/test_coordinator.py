@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -14,7 +15,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
-from custom_components.openhab_bridge.api import OpenHabNotFoundError
+from custom_components.openhab_bridge.api import OpenHabError, OpenHabNotFoundError
 from custom_components.openhab_bridge.const import (
     DOMAIN,
     EVENT_COMMAND_UNCONFIRMED,
@@ -251,6 +252,95 @@ async def test_confirmed_command_clears_pending(hass, config_entry, mock_client)
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
     await hass.async_block_till_done()
     assert events == []
+
+
+@pytest.mark.parametrize("method", ["async_send_command", "async_post_update"])
+async def test_echo_arriving_before_the_response_confirms(
+    hass, config_entry, mock_client, method
+):
+    """The WebSocket can deliver the echo before REST has answered.
+
+    Registering the write only once the request returned meant a fast echo
+    found nothing to confirm, and the write then expired as "unconfirmed"
+    although openHAB had acted on it.
+    """
+    coordinator = await _coordinator(hass, config_entry, mock_client)
+    unconfirmed = async_capture_events(hass, EVENT_COMMAND_UNCONFIRMED)
+
+    async def _echo_first(name, value):
+        coordinator._handle_event(_state_event(name, value))
+
+    getattr(mock_client, method).side_effect = _echo_first
+    await getattr(coordinator, method)("Kitchen_Light", "ON")
+
+    assert coordinator.states["Kitchen_Light"] == "ON"
+    assert coordinator.async_pending_command("Kitchen_Light") is None
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+    await hass.async_block_till_done()
+    assert unconfirmed == []
+    assert coordinator.unconfirmed_commands == 0
+
+
+async def test_early_echo_is_still_labelled_as_ours(hass, config_entry, mock_client):
+    """Origin must not depend on whether REST or the WebSocket wins the race."""
+    coordinator = await _coordinator(hass, config_entry, mock_client)
+    events = async_capture_events(hass, EVENT_ITEM_EVENT)
+
+    async def _echo_first(name, value):
+        coordinator._handle_event(_command_event(name, value))
+
+    mock_client.async_send_command.side_effect = _echo_first
+    await coordinator.async_send_command("Kitchen_Light", "ON")
+    await hass.async_block_till_done()
+
+    assert [event.data["origin"] for event in events] == ["home_assistant"]
+
+
+async def test_failed_write_is_not_left_pending(hass, config_entry, mock_client):
+    """A request that errors was already reported; it must not expire as well."""
+    coordinator = await _coordinator(hass, config_entry, mock_client)
+    unconfirmed = async_capture_events(hass, EVENT_COMMAND_UNCONFIRMED)
+    mock_client.async_send_command.side_effect = OpenHabError("boom")
+
+    with pytest.raises(HomeAssistantError, match="boom"):
+        await coordinator.async_send_command("Kitchen_Light", "ON")
+
+    assert coordinator.async_pending_command("Kitchen_Light") is None
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+    await hass.async_block_till_done()
+    assert unconfirmed == []
+
+
+@pytest.mark.parametrize("first_fails", [False, True])
+async def test_overlapping_writes_keep_the_latest_pending(
+    hass, config_entry, mock_client, first_fails
+):
+    """A slow first request must not displace the write that replaced it."""
+    coordinator = await _coordinator(hass, config_entry, mock_client)
+    release = asyncio.Event()
+
+    async def _slow_on(name, value):
+        if value == "ON":
+            await release.wait()
+            if first_fails:
+                raise OpenHabError("boom")
+
+    mock_client.async_send_command.side_effect = _slow_on
+    first = hass.async_create_task(
+        coordinator.async_send_command("Kitchen_Light", "ON")
+    )
+    await asyncio.sleep(0)
+    await coordinator.async_send_command("Kitchen_Light", "OFF")
+    release.set()
+    await asyncio.gather(first, return_exceptions=True)
+
+    assert coordinator.async_pending_command("Kitchen_Light") == "OFF"
+
+    # An ON that did go out is a stale echo. One that never reached openHAB has
+    # no echo, so an ON arriving now is somebody else's change and must land.
+    coordinator._handle_event(_state_event("Kitchen_Light", "ON"))
+    assert coordinator.states["Kitchen_Light"] == ("ON" if first_fails else "OFF")
 
 
 async def test_missing_item_raises_one_issue_and_clears(

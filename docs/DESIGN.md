@@ -203,7 +203,10 @@ Three layers sit on top, in `coordinator.py`:
 
 1. **Pending-write tracking.** `(item → expected value, seq, timestamp)`, letting us
    tell *our* echo from a genuine external change, and letting bus events carry
-   `origin: home_assistant`.
+   `origin: home_assistant`. **Registered before the REST request is sent, not after it
+   returns.** The WebSocket is a separate connection and often delivers the echo first;
+   recorded late, a command that worked expired as "unconfirmed" and its event was
+   labelled `origin: openhab`. Only the expiry timer waits for the response.
 2. **Stale-echo rejection.** A fast double-toggle can deliver command #1's echo after
    command #2 was sent. Echoes matching a superseded write are dropped rather than
    flipping the UI backwards. Capped at `MAX_SUPERSEDED = 4` — an early unbounded

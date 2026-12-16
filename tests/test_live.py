@@ -404,6 +404,36 @@ async def test_unconfirmed_command_is_reported(hass, live_items):
 
 
 @needs_write_item
+async def test_fast_echo_is_never_left_unconfirmed(hass, live_items):
+    """Every write must be confirmed, however quickly openHAB echoes it.
+
+    openHAB delivers the echo on the WebSocket and the REST response on a
+    separate connection, and which arrives first varies from write to write.
+    Repeated because a single write can pass by luck. Uses postUpdate, so it
+    works for an autoupdate=false item and asks no bound thing to do anything.
+    """
+    entry = await _setup(hass, {TEST_ITEM: {"platform": "switch"}})
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    original = coordinator.states.get(TEST_ITEM)
+    assert original in ("ON", "OFF"), f"unexpected starting state {original!r}"
+    flipped = "OFF" if original == "ON" else "ON"
+
+    unconfirmed = 0
+    # An even number of writes, so the item ends where it started.
+    for index in range(40):
+        value = original if index % 2 else flipped
+        await coordinator.async_post_update(TEST_ITEM, value)
+        if not await wait_for(
+            lambda: coordinator.async_pending_command(TEST_ITEM) is None, timeout=2
+        ):
+            unconfirmed += 1
+            assert coordinator.states.get(TEST_ITEM) == value
+
+    print(f"\n  {unconfirmed} of 40 writes applied but left unconfirmed")
+    assert unconfirmed == 0
+
+
+@needs_write_item
 async def test_last_command_attribute_live(hass, live_items):
     """A real command through real openHAB must surface on the entity."""
     item = next((i for i in live_items if i.name == TEST_ITEM), None)
